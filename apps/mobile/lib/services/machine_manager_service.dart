@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../constants/app_constants.dart';
 import '../models/machine.dart';
+import '../utils/platform_helper.dart';
 
 /// Manages machine configurations, health status, and version info.
 ///
@@ -26,6 +27,7 @@ class MachineManagerService {
   static const _oldMachinesKey = 'remote_machines';
   static const _oldUrlHistoryKey = 'url_history';
   static const _secureKeyPrefix = 'machine_';
+  static const _prefsApiKeyPrefix = 'machine_api_';
   static const _uuid = Uuid();
 
   final SharedPreferences _prefs;
@@ -65,6 +67,7 @@ class MachineManagerService {
   Future<void> init() async {
     await _migrateIfNeeded();
     _machines = _loadFromPrefs();
+    await _migrateMacOsApiKeysIfNeeded();
     _sortMachines();
     _notifyListeners();
     // Start health check after loading
@@ -133,10 +136,7 @@ class MachineManagerService {
             final apiKey = entry['apiKey'] as String?;
             final machineId = _uuid.v4();
             if (apiKey != null && apiKey.isNotEmpty) {
-              await _secureStorage.write(
-                key: '$_secureKeyPrefix${machineId}_api',
-                value: apiKey,
-              );
+              await _writeApiKey(machineId, apiKey);
             }
 
             final lastConnectedStr = entry['lastConnected'] as String?;
@@ -305,10 +305,7 @@ class MachineManagerService {
 
     // Save API key if provided
     if (apiKey != null && apiKey.isNotEmpty) {
-      await _secureStorage.write(
-        key: '$_secureKeyPrefix${machine.id}_api',
-        value: apiKey,
-      );
+      await _writeApiKey(machine.id, apiKey);
       machine = machine.copyWith(hasApiKey: true);
       final index = _machines.indexWhere((m) => m.id == machine!.id);
       if (index != -1) {
@@ -398,12 +395,9 @@ class MachineManagerService {
 
     // Handle credential updates
     if (clearApiKey) {
-      await _secureStorage.delete(key: '$_secureKeyPrefix${machine.id}_api');
+      await _deleteApiKey(machine.id);
     } else if (apiKey != null && apiKey.isNotEmpty) {
-      await _secureStorage.write(
-        key: '$_secureKeyPrefix${machine.id}_api',
-        value: apiKey,
-      );
+      await _writeApiKey(machine.id, apiKey);
     }
 
     if (clearCredentials) {
@@ -563,10 +557,7 @@ class MachineManagerService {
     String? sshPrivateKey,
   }) async {
     if (apiKey != null && apiKey.isNotEmpty) {
-      await _secureStorage.write(
-        key: '$_secureKeyPrefix${machineId}_api',
-        value: apiKey,
-      );
+      await _writeApiKey(machineId, apiKey);
     }
     if (sshPassword != null && sshPassword.isNotEmpty) {
       await _secureStorage.write(
@@ -583,14 +574,14 @@ class MachineManagerService {
   }
 
   Future<void> _deleteCredentials(String machineId) async {
-    await _secureStorage.delete(key: '$_secureKeyPrefix${machineId}_api');
+    await _deleteApiKey(machineId);
     await _secureStorage.delete(key: '$_secureKeyPrefix${machineId}_ssh_pass');
     await _secureStorage.delete(key: '$_secureKeyPrefix${machineId}_ssh_key');
   }
 
   /// Get API key for a machine
   Future<String?> getApiKey(String machineId) async {
-    return await _secureStorage.read(key: '$_secureKeyPrefix${machineId}_api');
+    return await _readApiKey(machineId);
   }
 
   /// Get SSH password for a machine
@@ -624,5 +615,49 @@ class MachineManagerService {
   void dispose() {
     stopPeriodicHealthCheck();
     _machinesController.close();
+  }
+
+  String _prefsApiKeyKey(String machineId) => '$_prefsApiKeyPrefix$machineId';
+
+  Future<void> _writeApiKey(String machineId, String value) async {
+    if (isMacOSPlatform) {
+      await _prefs.setString(_prefsApiKeyKey(machineId), value);
+      return;
+    }
+    await _secureStorage.write(
+      key: '$_secureKeyPrefix${machineId}_api',
+      value: value,
+    );
+  }
+
+  Future<String?> _readApiKey(String machineId) async {
+    if (isMacOSPlatform) {
+      return _prefs.getString(_prefsApiKeyKey(machineId));
+    }
+    return await _secureStorage.read(key: '$_secureKeyPrefix${machineId}_api');
+  }
+
+  Future<void> _deleteApiKey(String machineId) async {
+    if (isMacOSPlatform) {
+      await _prefs.remove(_prefsApiKeyKey(machineId));
+      return;
+    }
+    await _secureStorage.delete(key: '$_secureKeyPrefix${machineId}_api');
+  }
+
+  Future<void> _migrateMacOsApiKeysIfNeeded() async {
+    if (!isMacOSPlatform) return;
+
+    for (final machine in _machines) {
+      final prefsKey = _prefsApiKeyKey(machine.id);
+      if (_prefs.containsKey(prefsKey)) continue;
+
+      final secureValue = await _secureStorage.read(
+        key: '$_secureKeyPrefix${machine.id}_api',
+      );
+      if (secureValue == null || secureValue.isEmpty) continue;
+
+      await _prefs.setString(prefsKey, secureValue);
+    }
   }
 }
